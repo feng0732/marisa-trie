@@ -10,6 +10,7 @@ cimport iostream
 cimport base
 
 from cpython.buffer cimport PyBUF_SIMPLE, Py_buffer, PyObject_CheckBuffer, PyObject_GetBuffer, PyBuffer_Release
+from cpython.bytes cimport PyBytes_AsString
 
 import itertools
 import struct
@@ -297,20 +298,33 @@ cdef class _Trie:
         while self._trie.predictive_search(ag):
             yield self._get_key(ag)
 
-    cpdef list keys(self, prefix=None):
-        """Return a list of trie keys starting with a given ``prefix``."""
-        # non-generator inlined version of iterkeys()
+    cdef list _keys_with_ids(self, bytes b_prefix, list ids):
+        """Enumerate (key, key-id) pairs under ``b_prefix`` in key-id order.
+
+        MARISA's predictive search visits terminal nodes in dense key-id
+        order, so the emitted ids are ascending and match the ids used by
+        :meth:`restore_key` and stored in mapping tables. When ``ids`` is
+        not ``None``, each key id is appended to it in lockstep with the
+        returned keys, letting callers avoid a per-key reverse lookup.
+        """
         cdef list res = []
-        cdef bytes b_prefix = b''
-        if prefix is not None:
-            b_prefix = self._encode_key(prefix)
         cdef agent.Agent ag
         ag.set_query(b_prefix, len(b_prefix))
 
         while self._trie.predictive_search(ag):
             res.append(self._get_key(ag))
+            if ids is not None:
+                ids.append(ag.key().id())
 
         return res
+
+    cpdef list keys(self, prefix=None):
+        """Return a list of trie keys starting with a given ``prefix``."""
+        # non-generator inlined version of iterkeys()
+        cdef bytes b_prefix = b''
+        if prefix is not None:
+            b_prefix = self._encode_key(prefix)
+        return self._keys_with_ids(b_prefix, None)
 
     def has_keys_with_prefix(self, prefix=""):
         """
@@ -491,6 +505,32 @@ cdef class Trie(_UnicodeKeyedTrie):
             return -1
         return ag.key().id()
 
+    cdef _restore_key_id(self, int index):
+        """Return the key stored under MARISA key-id ``index``."""
+        cdef agent.Agent ag
+        ag.set_query(index)
+        self._trie.reverse_lookup(ag)
+        return self._get_key(ag)
+
+    cdef list _keys_by_id(self):
+        """Return every stored key in dense key-id order.
+
+        Uses one predictive search -- which reports each key together with
+        its dense id and is substantially faster than a reverse lookup per
+        id -- then places each key at its id slot.
+        """
+        cdef int num = self._trie.num_keys()
+        cdef list res = [None] * num
+        cdef agent.Agent ag
+        cdef key.Key k
+        cdef bytes raw
+        ag.set_query(b"", 0)
+        while self._trie.predictive_search(ag):
+            k = ag.key()
+            raw = k.ptr()[:k.length()]
+            res[k.id()] = raw.decode("utf8")
+        return res
+
     def iter_prefixes(self, unicode key):
         """
         Return an iterator of all prefixes of a given key.
@@ -586,6 +626,8 @@ cdef class StringTrie:
         cdef object item
         cdef list unique_values
         cdef list value_ids
+        cdef list key_id_list = []
+        cdef list value_id_list = []
         cdef int key_id
         cdef int value_id
         cdef int num_keys
@@ -623,20 +665,157 @@ cdef class StringTrie:
             self._id_map = b""
             return
 
+        # Enumerate both tries in key-id order. MARISA assigns dense ids in
+        # enumeration order (which may reorder the input keys), so a single
+        # predictive search yields each stored key together with its id.
+        # Building the id map from that enumeration avoids a per-key
+        # lookup() round trip while staying correct under reordering.
+        cdef list ordered_keys = self._key_trie._keys_with_ids(b"", key_id_list)
+        cdef list ordered_values = self._value_trie._keys_with_ids(
+            b"", value_id_list)
+
+        # Map each distinct value string to the id the value trie assigned
+        # it; the trie's own enumeration is the only order guaranteed to
+        # line up with value_id_list.
+        cdef dict value_id_by_value = {
+            ordered_values[i]: value_id_list[i]
+            for i in range(len(ordered_values))
+        }
+
         value_ids = [0] * num_keys
-        for key in keys:
-            key_id = self._key_trie[key]
-            value_id = self._value_trie[value_by_key[key]]
+        for i in range(num_keys):
+            key_id = key_id_list[i]
+            value_id = value_id_by_value[value_by_key[ordered_keys[i]]]
             value_ids[key_id] = value_id
         self._id_map = struct.pack("<%dI" % num_keys, *value_ids)
 
     cdef int _value_id_from_key_id(self, int key_id) except -1:
         return <int>_U32.unpack_from(self._id_map, key_id * 4)[0]
 
+    cdef const unsigned int* _id_map_ptr(self):
+        """Raw pointer to the packed little-endian value-id table.
+
+        Indexing the bytes directly avoids memoryview object overhead in
+        the batch traversal hot loops. The bytes object is kept alive for
+        the duration of the call by ``self._id_map``.
+        """
+        return <const unsigned int *>PyBytes_AsString(self._id_map)
+
     cdef unicode _value_for_key(self, unicode key):
         cdef int key_id = self._key_trie[key]
         cdef int value_id = self._value_id_from_key_id(key_id)
         return self._value_trie.restore_key(value_id)
+
+    cdef list _value_strings_by_id(self):
+        """Restore every distinct value string, indexed by value-id.
+
+        One predictive search restores each value exactly once and slots it
+        at its dense id; this avoids a reverse lookup per distinct value.
+        The table is built fresh per call, so traversals retain no extra
+        state on the trie.
+        """
+        return self._value_trie._keys_by_id()
+
+    cdef list _values_for_ids(self, list key_ids):
+        """Resolve the value of every key id in ``key_ids``.
+
+        The packed 4-byte id table is indexed directly (no copy, no per-id
+        struct unpacking) in a single tight loop. The value strings
+        themselves are restored once by :meth:`_value_strings_by_id`.
+        """
+        cdef list value_strings = self._value_strings_by_id()
+        cdef const unsigned int* id_map = self._id_map_ptr()
+        cdef Py_ssize_t count = len(key_ids)
+        cdef list res = [None] * count
+        cdef Py_ssize_t i
+        cdef int key_id
+
+        for i in range(count):
+            key_id = <int>key_ids[i]
+            res[i] = value_strings[<Py_ssize_t>id_map[key_id]]
+        return res
+
+    cdef list _enumerate_values(self, unicode prefix, list out_values):
+        """Predictive-search keys under ``prefix`` and resolve each value.
+
+        Fuses the key enumeration, id-map indexing and value resolution into
+        one loop over a native view of the 4-byte id map. Two value
+        resolution strategies are picked per call:
+
+        * without a prefix, every key is visited anyway, so one predictive
+          sweep restores the whole value table cheaply;
+        * with a prefix, values are restored lazily and memoized for the
+          call, so a narrow (or empty) match set pays only for its values.
+
+        No state is retained on the trie afterwards.
+        """
+        cdef bytes b_prefix = b""
+        if prefix:
+            b_prefix = <bytes>prefix.encode("utf8")
+        cdef const unsigned int* id_map = self._id_map_ptr()
+        cdef agent.Agent ag
+        cdef int value_id
+        cdef list value_strings
+        cdef dict cache
+        ag.set_query(b_prefix, len(b_prefix))
+
+        if not prefix:
+            value_strings = self._value_strings_by_id()
+            while self._key_trie._trie.predictive_search(ag):
+                out_values.append(
+                    value_strings[<Py_ssize_t>id_map[ag.key().id()]])
+            return out_values
+
+        cache = {}
+        while self._key_trie._trie.predictive_search(ag):
+            value_id = <int>id_map[ag.key().id()]
+            if value_id not in cache:
+                cache[value_id] = self._value_trie._restore_key_id(value_id)
+            out_values.append(cache[value_id])
+        return out_values
+
+    cdef list _enumerate_items(self, unicode prefix, list out_items):
+        """Predictive-search keys under ``prefix`` and build (key, value).
+
+        Picks the same value-resolution strategy as
+        :meth:`_enumerate_values`.
+        """
+        cdef bytes b_prefix = b""
+        if prefix:
+            b_prefix = <bytes>prefix.encode("utf8")
+        cdef const unsigned int* id_map = self._id_map_ptr()
+        cdef agent.Agent ag
+        cdef object key_str
+        cdef object raw
+        cdef trie.Trie* kt = self._key_trie._trie
+        cdef key.Key ckey
+        cdef int value_id
+        cdef list value_strings
+        cdef dict cache
+        ag.set_query(b_prefix, len(b_prefix))
+
+        if not prefix:
+            # One fused key sweep: the predictive search already reports
+            # each key's dense id, so the value table is indexed directly.
+            value_strings = self._value_strings_by_id()
+            while kt.predictive_search(ag):
+                ckey = ag.key()
+                raw = ckey.ptr()[:ckey.length()]
+                key_str = (<bytes>raw).decode("utf8")
+                out_items.append(
+                    (key_str, value_strings[<Py_ssize_t>id_map[ckey.id()]]))
+            return out_items
+
+        cache = {}
+        while kt.predictive_search(ag):
+            ckey = ag.key()
+            raw = ckey.ptr()[:ckey.length()]
+            key_str = (<bytes>raw).decode("utf8")
+            value_id = <int>id_map[ckey.id()]
+            if value_id not in cache:
+                cache[value_id] = self._value_trie._restore_key_id(value_id)
+            out_items.append((key_str, cache[value_id]))
+        return out_items
 
     def __richcmp__(self, other, int op):
         if op == 2:  # ==
@@ -699,28 +878,20 @@ cdef class StringTrie:
         return self._key_trie.keys(prefix)
 
     def itervalues(self, unicode prefix=""):
-        cdef unicode key
-        for key in self._key_trie.iterkeys(prefix):
-            yield self._value_for_key(key)
+        cdef object value
+        for value in self._enumerate_values(prefix, []):
+            yield value
 
     cpdef list values(self, unicode prefix=""):
-        cdef unicode key
-        cdef list res = []
-        for key in self._key_trie.iterkeys(prefix):
-            res.append(self._value_for_key(key))
-        return res
+        return self._enumerate_values(prefix, [])
 
     def iteritems(self, unicode prefix=""):
-        cdef unicode key
-        for key in self._key_trie.iterkeys(prefix):
-            yield key, self._value_for_key(key)
+        cdef object item
+        for item in self._enumerate_items(prefix, []):
+            yield item
 
     cpdef list items(self, unicode prefix=""):
-        cdef unicode key
-        cdef list res = []
-        for key in self._key_trie.iterkeys(prefix):
-            res.append((key, self._value_for_key(key)))
-        return res
+        return self._enumerate_items(prefix, [])
 
     def iter_prefix_items(self, unicode key):
         cdef unicode prefix
@@ -728,10 +899,17 @@ cdef class StringTrie:
             yield prefix, self._value_for_key(prefix)
 
     cpdef list prefix_items(self, unicode key):
-        cdef unicode prefix
+        cdef list prefixes = self._key_trie.prefixes(key)
+        cdef list key_ids = []
+        cdef int i
+        # Map each prefix key to its id directly via the key trie, reusing
+        # the same single-sweep value resolution as items().
+        for i in range(len(prefixes)):
+            key_ids.append(self._key_trie.key_id(prefixes[i]))
+        cdef list values = self._values_for_ids(key_ids)
         cdef list res = []
-        for prefix in self._key_trie.iter_prefixes(key):
-            res.append((prefix, self._value_for_key(prefix)))
+        for i in range(len(prefixes)):
+            res.append((prefixes[i], values[i]))
         return res
 
     cpdef bytes tobytes(self) except +:
@@ -790,12 +968,25 @@ cdef class StringTrie:
         if len(self._key_trie) != id_map_len // 4:
             raise ValueError("Invalid StringTrie data: key trie and id map length mismatch")
 
-        for key_id in range(len(self._key_trie)):
-            value_id = self._value_id_from_key_id(key_id)
-            if value_id < 0 or value_id >= len(self._value_trie):
-                raise ValueError("Invalid StringTrie data: value id out of range")
+        self._check_id_map_bounds()
 
         return self
+
+    cdef _check_id_map_bounds(self):
+        """Reject value ids that do not index the value trie.
+
+        The id map stores native little-endian unsigned 32-bit ids, viewed
+        here without copying or per-id struct unpacking. A single pass over
+        the view is enough: ids are unsigned, so an upper-bound check also
+        rejects every negative interpretation.
+        """
+        cdef int num_values = len(self._value_trie)
+        cdef const unsigned int[:] ids = memoryview(self._id_map).cast("I")
+        cdef Py_ssize_t i
+        for i in range(ids.shape[0]):
+            if ids[i] >= <unsigned int>num_values:
+                raise ValueError(
+                    "Invalid StringTrie data: value id out of range")
 
     def save(self, path):
         """Save a StringTrie to a specified path."""

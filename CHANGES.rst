@@ -5,7 +5,15 @@ CHANGES
 1.4.3-dev (202x-xx-xx)
 ----------------------
 
-*
+* Made ``StringTrie.values()`` and ``StringTrie.items()`` (and their
+  iterator/prefix variants) resolve values in a single traversal instead of
+  re-looking-up every key, so they run within roughly the same time as
+  ``keys()`` even for large tries. Results, ordering, value identity and
+  long-term memory usage are unchanged, and out-of-range payload ids are
+  still rejected when loading.
+* Sped up ``StringTrie`` construction and ``frombytes`` loading; the payload
+  id table is now validated in one vectorized pass rather than with a
+  per-id lookup.
 
 1.4.2 (2026-12-01)
 ------------------
