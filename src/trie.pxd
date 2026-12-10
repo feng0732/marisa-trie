@@ -2,6 +2,8 @@ cimport agent
 cimport base
 cimport keyset
 
+from libcpp.vector cimport vector
+
 
 cdef extern from "<marisa/trie.h>" namespace "marisa" nogil:
 
@@ -24,6 +26,10 @@ cdef extern from "<marisa/trie.h>" namespace "marisa" nogil:
         void reverse_lookup(agent.Agent &agent) except +KeyError
         bint common_prefix_search(agent.Agent &agent) except +
         bint predictive_search(agent.Agent &agent) except +
+
+        void prefix_boundaries(const char *query, size_t length,
+                               unsigned char separator,
+                               vector[unsigned int] &boundaries) except +
 
         int num_tries() except +
         int num_keys() except +

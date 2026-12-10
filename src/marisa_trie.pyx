@@ -10,6 +10,7 @@ cimport iostream
 cimport base
 
 from cpython.buffer cimport PyBUF_SIMPLE, Py_buffer, PyObject_CheckBuffer, PyObject_GetBuffer, PyBuffer_Release
+from libcpp.vector cimport vector
 
 import itertools
 import struct
@@ -723,15 +724,37 @@ cdef class StringTrie:
         return res
 
     def iter_prefix_items(self, unicode key):
+        # The key trie's common-prefix sweep already yields each prefix
+        # together with its dense key id in enumeration order; resolve the
+        # value through the id map and restore each distinct value at most
+        # once instead of re-looking-up every prefix key.
+        cdef dict value_cache = {}
         cdef unicode prefix
-        for prefix in self._key_trie.iter_prefixes(key):
-            yield prefix, self._value_for_key(prefix)
+        cdef int key_id
+        cdef int value_id
+        cdef unicode value
+        for prefix, key_id in self._key_trie.iter_prefixes_with_ids(key):
+            value_id = self._value_id_from_key_id(key_id)
+            value = value_cache.get(value_id)
+            if value is None:
+                value = self._value_trie.restore_key(value_id)
+                value_cache[value_id] = value
+            yield prefix, value
 
     cpdef list prefix_items(self, unicode key):
-        cdef unicode prefix
         cdef list res = []
-        for prefix in self._key_trie.iter_prefixes(key):
-            res.append((prefix, self._value_for_key(prefix)))
+        cdef dict value_cache = {}
+        cdef unicode prefix
+        cdef int key_id
+        cdef int value_id
+        cdef unicode value
+        for prefix, key_id in self._key_trie.iter_prefixes_with_ids(key):
+            value_id = self._value_id_from_key_id(key_id)
+            value = value_cache.get(value_id)
+            if value is None:
+                value = self._value_trie.restore_key(value_id)
+                value_cache[value_id] = value
+            res.append((prefix, value))
         return res
 
     cpdef bytes tobytes(self) except +:
@@ -852,30 +875,49 @@ cdef class BytesTrie(_UnicodeKeyedTrie):
         ag.set_query(_key, len(_key))
         return self._trie.predictive_search(ag)
 
+    def iter_prefixes(self, unicode key):
+        """
+        Return an iterator of all prefixes of a given key that are stored
+        as keys in this payload trie, in ascending prefix-length order.
+        """
+        cdef bytes b_key = <bytes>key.encode('utf8')
+        if len(b_key) == 0:
+            return
+        cdef vector[unsigned int] offsets
+        self._trie.prefix_boundaries(
+            <const char *>b_key, <size_t>len(b_key),
+            self._c_value_separator, offsets)
+        cdef size_t i
+        cdef unsigned int off
+        for i in range(offsets.size()):
+            off = offsets[i]
+            yield b_key[:off].decode('utf8')
+
     cpdef list prefixes(self, unicode key):
         """
         Return a list with all prefixes of a given key.
+
+        The raw trie stores ``utf8(key) + separator + payload`` entries.
+        A single linear pass over the encoded query asks the C++ trie for
+        the separator boundary offsets instead of re-running a full
+        predictive search for every prefix length, which made the previous
+        implementation quadratic in the key length.
         """
-
-        # XXX: is there a char-walking API in libmarisa?
-        # This implementation is suboptimal.
-
-        cdef agent.Agent ag
+        cdef bytes b_key = <bytes>key.encode('utf8')
+        if len(b_key) == 0:
+            # The legacy loop starts at prefix length 1, so an empty query
+            # always yields an empty list even for an empty stored key.
+            return []
+        cdef vector[unsigned int] offsets
+        self._trie.prefix_boundaries(
+            <const char *>b_key, <size_t>len(b_key),
+            self._c_value_separator, offsets)
         cdef list res = []
-        cdef int key_len = len(key)
-        cdef unicode prefix
-        cdef bytes b_prefix
-        cdef int ind = 1
-
-        while ind <= key_len:
-            prefix = key[:ind]
-            b_prefix = <bytes>(prefix.encode('utf8') + self._b_value_separator)
-            ag.set_query(b_prefix, len(b_prefix))
-            if self._trie.predictive_search(ag):
-                res.append(prefix)
-
-            ind += 1
-
+        cdef size_t i
+        cdef unsigned int off
+        for i in range(offsets.size()):
+            off = offsets[i]
+            res.append(b_key[:off].decode('utf8'))
         return res
 
     def __getitem__(self, key):

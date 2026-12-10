@@ -1,6 +1,8 @@
 #ifndef MARISA_GRIMOIRE_TRIE_LOUDS_TRIE_H_
 #define MARISA_GRIMOIRE_TRIE_LOUDS_TRIE_H_
 
+#include <vector>
+
 #include "marisa/keyset.h"
 #include "marisa/agent.h"
 #include "marisa/grimoire/vector.h"
@@ -28,6 +30,14 @@ class LoudsTrie  {
   void reverse_lookup(Agent &agent) const;
   bool common_prefix_search(Agent &agent) const;
   bool predictive_search(Agent &agent) const;
+
+  // Enumerates the byte offsets (UTF-8 code-point ends) of ``query`` at
+  // which the trie has an outgoing edge labelled ``separator``.  The query
+  // is walked once, so the cost is linear in ``length`` plus the number of
+  // reported offsets.  This backs the payload-trie ``prefixes`` API, whose
+  // previous implementation re-walked the trie for every prefix length.
+  void prefix_boundaries(const char *query, std::size_t length,
+      char separator, std::vector<UInt32> *boundaries) const;
 
   std::size_t num_tries() const {
     return config_.num_tries();

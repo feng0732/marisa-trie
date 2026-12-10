@@ -5,7 +5,15 @@ CHANGES
 1.4.3-dev (202x-xx-xx)
 ----------------------
 
-*
+* ``BytesTrie.prefixes()`` and ``RecordTrie.prefixes()`` now enumerate
+  prefixes in a single linear pass over the query key instead of
+  re-running a trie search for every prefix length, so long-key prefix
+  enumeration no longer grows quadratically with key length.  The returned
+  keys, payloads and order are unchanged, and ``BytesTrie``/``RecordTrie``
+  gain an ``iter_prefixes()`` generator counterpart.
+* ``StringTrie.prefix_items()`` / ``iter_prefix_items()`` resolve values
+  through the key-id map carried by the common-prefix sweep instead of
+  re-looking-up every prefix key.
 
 1.4.2 (2026-12-01)
 ------------------

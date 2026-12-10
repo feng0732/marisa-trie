@@ -1,6 +1,8 @@
 #ifndef MARISA_TRIE_H_
 #define MARISA_TRIE_H_
 
+#include <vector>
+
 #include "marisa/keyset.h"
 #include "marisa/agent.h"
 
@@ -35,6 +37,12 @@ class Trie {
   void reverse_lookup(Agent &agent) const;
   bool common_prefix_search(Agent &agent) const;
   bool predictive_search(Agent &agent) const;
+
+  // Reports the UTF-8 code-point end offsets of ``query`` at which an
+  // edge labelled ``separator`` exists.  Single-pass, linear in the
+  // query length; used by the payload-trie prefix enumeration.
+  void prefix_boundaries(const char *query, std::size_t length,
+      unsigned char separator, std::vector<UInt32> &boundaries) const;
 
   std::size_t num_tries() const;
   std::size_t num_keys() const;

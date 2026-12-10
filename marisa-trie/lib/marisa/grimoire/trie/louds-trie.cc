@@ -1,6 +1,8 @@
 #include <algorithm>
+#include <cstring>
 #include <functional>
 #include <queue>
+#include <vector>
 
 #include "marisa/grimoire/algorithm.h"
 #include "marisa/grimoire/trie/header.h"
@@ -131,6 +133,127 @@ bool LoudsTrie::common_prefix_search(Agent &agent) const {
   }
   state.set_status_code(MARISA_END_OF_COMMON_PREFIX_SEARCH);
   return false;
+}
+
+void LoudsTrie::prefix_boundaries(const char *query, std::size_t length,
+    char separator, std::vector<UInt32> *boundaries) const {
+  MARISA_DEBUG_IF((query == NULL) && (length != 0), MARISA_NULL_ERROR);
+  MARISA_DEBUG_IF(boundaries == NULL, MARISA_NULL_ERROR);
+
+  // Byte offsets of UTF-8 code-point ends.  The caller encoded a Python
+  // unicode key as UTF-8, so these offsets are exactly the byte lengths of
+  // the successive character prefixes that the legacy loop examined.
+  Vector<UInt32> ends;
+  for (std::size_t i = 0; i < length; ) {
+    const unsigned char c = static_cast<unsigned char>(query[i]);
+    std::size_t char_length = 1;
+    if ((c & 0xE0U) == 0xC0U) {
+      char_length = 2;
+    } else if ((c & 0xF0U) == 0xE0U) {
+      char_length = 3;
+    } else if ((c & 0xF8U) == 0xF0U) {
+      char_length = 4;
+    }
+    i += char_length;
+    ends.push_back(static_cast<UInt32>(i));
+  }
+
+  // Fast path: walk the encoded key once with the same child resolution
+  // as predictive search.  At every character boundary that lands on an
+  // explicit node, probe for the separator edge with a one-byte predictive
+  // child lookup; boundaries skipped inside a compressed link segment are
+  // decided by the segment byte that the legacy per-prefix query would
+  // compare against the separator.
+  std::vector<UInt32> fast;
+  bool linear_ok = true;
+  {
+    Agent walk_agent;
+    walk_agent.init_state();
+    walk_agent.set_query(query, length);
+    State &walk_state = walk_agent.state();
+    walk_state.common_prefix_search_init();
+
+    Agent probe_agent;
+    probe_agent.init_state();
+    const char separator_byte = separator;
+    probe_agent.set_query(&separator_byte, 1);
+
+    std::size_t end_index = 0;
+    while (walk_state.query_pos() < length) {
+      if (!predictive_find_child(walk_agent)) {
+        linear_ok = false;
+        break;
+      }
+      const std::size_t consumed_end = walk_state.query_pos();
+      const std::size_t reached_node = walk_state.node_id();
+
+      while ((end_index < ends.size()) &&
+          (static_cast<std::size_t>(ends[end_index]) <= consumed_end)) {
+        const UInt32 boundary = ends[end_index++];
+        if (static_cast<std::size_t>(boundary) >= length) {
+          // The full-key boundary is checked with one exact search below.
+          continue;
+        }
+        bool exists = false;
+        if (static_cast<std::size_t>(boundary) == consumed_end) {
+          State &probe_state = probe_agent.state();
+          probe_state.lookup_init();
+          probe_state.set_node_id(reached_node);
+          probe_state.key_buf().resize(0);
+          exists = predictive_find_child(probe_agent);
+        } else {
+          // Interior of a compressed run crossed by the link transition:
+          // the run matched the query bytes up to this boundary, so the
+          // legacy query's separator comparison is query[boundary] vs sep.
+          exists = (static_cast<unsigned char>(query[boundary]) ==
+              static_cast<unsigned char>(separator));
+        }
+        if (exists) {
+          fast.push_back(boundary);
+        }
+      }
+    }
+  }
+
+  if (!linear_ok) {
+    // Exact fallback: the original algorithm (one fresh predictive search
+    // per character prefix), executed in C++.  It is only used when the
+    // single walk diverges from the trie and guarantees byte-for-byte
+    // identical results for every layout and query.
+    Agent agent;
+    agent.init_state();
+    std::vector<char> query_buffer;
+    for (std::size_t i = 0; i < ends.size(); ++i) {
+      const std::size_t boundary = ends[i];
+      query_buffer.resize(boundary + 1);
+      if (boundary != 0) {
+        std::memcpy(query_buffer.data(), query, boundary);
+      }
+      query_buffer[boundary] = separator;
+      agent.set_query(query_buffer.data(), boundary + 1);
+      if (predictive_search(agent)) {
+        boundaries->push_back(static_cast<UInt32>(boundary));
+      }
+    }
+    return;
+  }
+
+  boundaries->insert(boundaries->end(), fast.begin(), fast.end());
+
+  // Final boundary (the whole encoded key): one exact predictive search
+  // for query followed by the separator byte.  This also covers the case
+  // where the key ends inside a compressed link segment.
+  std::vector<char> full_query(length + 1);
+  if (length != 0) {
+    std::memcpy(full_query.data(), query, length);
+  }
+  full_query[length] = separator;
+  Agent agent;
+  agent.init_state();
+  agent.set_query(full_query.data(), length + 1);
+  if (predictive_search(agent)) {
+    boundaries->push_back(static_cast<UInt32>(length));
+  }
 }
 
 bool LoudsTrie::predictive_search(Agent &agent) const {

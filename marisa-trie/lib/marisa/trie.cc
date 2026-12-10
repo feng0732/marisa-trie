@@ -115,6 +115,13 @@ bool Trie::predictive_search(Agent &agent) const {
   return trie_->predictive_search(agent);
 }
 
+void Trie::prefix_boundaries(const char *query, std::size_t length,
+    unsigned char separator, std::vector<UInt32> &boundaries) const {
+  MARISA_THROW_IF(trie_.get() == NULL, MARISA_STATE_ERROR);
+  trie_->prefix_boundaries(query, length,
+      static_cast<char>(separator), &boundaries);
+}
+
 std::size_t Trie::num_tries() const {
   MARISA_THROW_IF(trie_.get() == NULL, MARISA_STATE_ERROR);
   return trie_->num_tries();
