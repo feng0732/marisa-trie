@@ -5,7 +5,20 @@ CHANGES
 1.4.3-dev (202x-xx-xx)
 ----------------------
 
-*
+* ``tobytes()``/``frombytes()`` and pickling now stream trie data directly
+  into/out of the destination buffer instead of going through a temporary
+  ``std::stringstream`` copy.  Peak memory for a round trip is now roughly
+  the size of the serialized data rather than several times it, and the
+  serialized bytes are unchanged.
+* ``StringTrie.tobytes()``/``frombytes()`` compose and read the header, the
+  two sub-tries and the id map in place, without building intermediate
+  blobs or slicing the input, so payload data is no longer copied several
+  times.
+* ``BytesTrie``/``RecordTrie`` keys are assembled with a single UTF-8
+  encode and one buffer copy while building, avoiding the intermediate
+  ``bytes`` objects that ``key + separator + payload`` used to create.
+* The loaded value trie is still validated against the key-id map: malformed
+  input raises the same errors as before.
 
 1.4.2 (2026-12-01)
 ------------------
